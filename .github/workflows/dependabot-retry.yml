@@ -1,0 +1,93 @@
+name: Dependabot Auto Retry
+
+on:
+  schedule:
+    # Run daily at 9am UTC
+    - cron: "0 9 * * *"
+  workflow_dispatch:
+    inputs:
+      force:
+        description: "Retry all open alerts regardless of age"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  security-events: write
+  pull-requests: read
+
+jobs:
+  retry-dependabot-alerts:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Retry stale Dependabot alerts
+        uses: actions/github-script@v7
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          script: |
+            const owner = context.repo.owner;
+            const repo = context.repo.repo;
+            const force = '${{ inputs.force }}' === 'true';
+            const oneDayAgo = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
+
+            // List open dependabot alerts
+            const alerts = await github.paginate(
+              github.rest.dependabot.listAlertsForRepo,
+              { owner, repo, state: 'open', sort: 'created', direction: 'asc', per_page: 100 }
+            );
+
+            const candidates = force
+              ? alerts
+              : alerts.filter(a => a.created_at < oneDayAgo);
+            core.info(`Mode: ${force ? 'force (all open alerts)' : 'scheduled (>1 day old)'}`);
+            core.info(`Candidate alerts: ${candidates.length} (of ${alerts.length} total open)`);
+
+            // Get open Dependabot PRs to skip alerts that already have one
+            const pulls = await github.paginate(
+              github.rest.pulls.list,
+              { owner, repo, state: 'open', per_page: 100 }
+            );
+            const dependabotBranches = new Set(
+              pulls
+                .filter(p => p.user?.login === 'dependabot[bot]')
+                .map(p => p.head.ref)
+            );
+
+            let retried = 0;
+            let skipped = 0;
+            for (const alert of candidates) {
+              const pkg = alert.dependency?.package?.name || 'unknown';
+              const ecosystem = alert.dependency?.package?.ecosystem || '';
+              const hasPR = [...dependabotBranches].some(
+                b => b.includes(`dependabot/${ecosystem}/${pkg}`)
+              );
+              if (hasPR) {
+                core.info(`Skipping alert #${alert.number} (${pkg}) — PR already exists`);
+                skipped++;
+                continue;
+              }
+
+              core.info(`Retrying alert #${alert.number} (${pkg})`);
+              try {
+                await github.rest.dependabot.updateAlert({
+                  owner, repo,
+                  alert_number: alert.number,
+                  state: 'dismissed',
+                  dismissed_reason: 'fix_started',
+                  dismissed_comment: 'Auto-retry: dismissing to trigger Dependabot re-evaluation'
+                });
+                await github.rest.dependabot.updateAlert({
+                  owner, repo,
+                  alert_number: alert.number,
+                  state: 'open'
+                });
+                core.info(`  ✓ Alert #${alert.number} retried`);
+                retried++;
+              } catch (err) {
+                core.warning(`  ✗ Failed to retry alert #${alert.number}: ${err.message}`);
+              }
+            }
+
+            core.summary.addHeading('Dependabot Auto Retry', 2);
+            core.summary.addRaw(`Retried ${retried} alerts, skipped ${skipped} (PR already exists)`);
+            await core.summary.write();
